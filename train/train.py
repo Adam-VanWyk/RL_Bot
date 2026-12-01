@@ -28,6 +28,9 @@ def main():
     p.add_argument("--n-steps", type=int, default=1024, help="steps per env per PPO update")
     p.add_argument("--batch-size", type=int, default=512)
     p.add_argument("--run-name", default="baseline")
+    p.add_argument("--opponent", default="noop", choices=["noop", "random", "chaser"], help="scripted orange opponent")
+    p.add_argument("--start", default="kickoff", choices=["kickoff", "random", "mixed"],
+                   help="episode start states: kickoff, random ball/car placement, or 50/50 mix")
     p.add_argument("--init-from", default=None, help="path to a model .zip to start from (e.g. a behavior-cloned policy)")
     args = p.parse_args()
 
@@ -35,7 +38,8 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     vec_cls = SubprocVecEnv if args.n_envs > 1 else DummyVecEnv
-    env = make_vec_env(RocketLeagueEnv, n_envs=args.n_envs, seed=args.seed, vec_env_cls=vec_cls)
+    env = make_vec_env(RocketLeagueEnv, n_envs=args.n_envs, seed=args.seed, vec_env_cls=vec_cls,
+                       env_kwargs=dict(opponent=args.opponent, start=args.start))
 
     if args.init_from:
         model = PPO.load(args.init_from, env=env)
