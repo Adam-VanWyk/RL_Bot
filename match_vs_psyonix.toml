@@ -1,0 +1,23 @@
+#:schema https://rlbot.org/schemas/match.json
+# Test 2: the bot (blue) against Rocket League's built-in bot on orange.
+# skill: "Beginner", "Rookie", "Pro" or "AllStar". Start with Beginner.
+[rlbot]
+launcher = "Steam"
+auto_start_agents = false
+
+[match]
+enable_rendering = true
+skip_replays = true
+
+[mutators]
+match_length = "Unlimited"
+
+[[cars]]
+config_file = "src/bot.toml"
+team = 0  # Blue
+
+[[cars]]
+type = "psyonix"
+skill = "Beginner"
+loadout_file = "src/loadout.toml"
+team = 1  # Orange

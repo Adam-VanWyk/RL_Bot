@@ -1,10 +1,12 @@
+import sys
 from pathlib import Path
 from time import sleep
 
 from rlbot import flat
 from rlbot.managers import MatchManager
 
-MATCH_CONFIG_FILE = "rlbot.toml"
+# usage: python run.py [match_config.toml]   (default: rlbot.toml)
+MATCH_CONFIG_FILE = sys.argv[1] if len(sys.argv) > 1 else "rlbot.toml"
 
 if __name__ == "__main__":
     root_dir = Path(__file__).parent

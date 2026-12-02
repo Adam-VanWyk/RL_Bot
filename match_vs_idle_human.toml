@@ -1,0 +1,22 @@
+#:schema https://rlbot.org/schemas/match.json
+# Test 1: the bot (blue) against a human on orange who does NOT touch the controller.
+# That is the "do-nothing opponent" the bot was first trained against.
+[rlbot]
+launcher = "Steam"
+# Start the bot yourself: `python src/bot.py` (so you can see its log output)
+auto_start_agents = false
+
+[match]
+enable_rendering = true
+skip_replays = true
+
+[mutators]
+match_length = "Unlimited"
+
+[[cars]]
+config_file = "src/bot.toml"
+team = 0  # Blue. The policy was trained as the blue car and does not support orange.
+
+[[cars]]
+type = "Human"
+team = 1  # Orange
