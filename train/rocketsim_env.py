@@ -2,7 +2,8 @@
 Single-agent Gymnasium wrapper around RLGym v2 + RocketSim (headless, no Rocket League needed).
 
 The learning agent is the blue car in a 1v1. The orange car is controlled by a simple
-scripted opponent: "noop" (does nothing), "random", or "chaser" (drives at the ball).
+scripted opponent: "noop" (does nothing), "random", "chaser" (drives at the ball and recovers when
+flipped onto its roof), or "chaser_v1" (the original chaser, which never recovers from its roof).
 """
 import random
 from typing import Any, Dict, List, Sequence, Tuple
@@ -11,7 +12,7 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from rlgym.api import RLGym, RewardFunction
+from rlgym.api import RLGym, RewardFunction, ObsBuilder
 from rlgym.rocket_league.action_parsers import LookupTableAction, RepeatAction
 from rlgym.rocket_league.api import GameState
 from rlgym.api import StateMutator
@@ -22,8 +23,9 @@ from rlgym.rocket_league.reward_functions import GoalReward, TouchReward
 from rlgym.rocket_league.sim import RocketSimEngine
 from rlgym.rocket_league.state_mutators import FixedTeamSizeMutator, KickoffMutator, MutatorSequence
 
-OPPONENTS = ("noop", "random", "chaser")
+OPPONENTS = ("noop", "random", "chaser", "chaser_v1")
 START_MODES = ("kickoff", "random", "mixed")
+OBS_MODES = ("default", "relative")
 TICK_SKIP = 8  # physics runs at 120 Hz, so the agent acts 15 times per game second
 
 
@@ -70,6 +72,61 @@ class MixedStartMutator(StateMutator[GameState]):
 
 def make_start_mutator(mode: str) -> StateMutator:
     return {"kickoff": KickoffMutator, "random": RandomStartMutator, "mixed": MixedStartMutator}[mode]()
+
+
+# ---------------------------------------------------------------- observations
+class CarFrameObs(ObsBuilder[Any, GameState, np.ndarray, Any]):
+    """Observation expressed in the controlled car's own frame (forward / left / up).
+
+    The default RLGym observation is in world coordinates with Euler angles, so the network has to
+    compute "where is the ball relative to where I'm facing" itself, through a yaw angle that wraps
+    at +-pi. Here that relationship is given directly: ball, goals and opponent as car-frame vectors,
+    car orientation as unit vectors (no wrap-around), plus a few world-frame values for field position.
+    Only valid for the blue (non-inverted) car, which is always the learning agent."""
+
+    POS, VEL, ANG = 5000.0, 2300.0, 5.5
+
+    def get_obs_space(self, agent):
+        return "real", 49
+
+    def reset(self, agents, initial_state, shared_info) -> None:
+        pass
+
+    def build_obs(self, agents, state, shared_info) -> Dict[Any, np.ndarray]:
+        return {a: self._obs(a, state) for a in agents}
+
+    def _obs(self, agent, state) -> np.ndarray:
+        car = state.cars[agent]
+        ph = car.physics
+        R = np.stack([ph.forward, ph.left, ph.up])  # rows: car axes in world coordinates
+
+        def local(v):  # world vector -> car frame
+            return R @ np.asarray(v, dtype=np.float64)
+
+        ball = state.ball
+        own_goal = np.array([0.0, -5120.0, 321.0])
+        opp_goal = np.array([0.0, 5120.0, 321.0])
+        parts = [
+            local(ball.position - ph.position) / self.POS,
+            local(ball.linear_velocity - ph.linear_velocity) / self.VEL,
+            local(ball.linear_velocity) / 6000.0,
+            local(ph.linear_velocity) / self.VEL,
+            local(ph.angular_velocity) / self.ANG,
+            local(opp_goal - ph.position) / self.POS,
+            local(own_goal - ph.position) / self.POS,
+            ph.forward, ph.up,
+            ph.position / np.array([4096.0, 5120.0, 2044.0]),
+            ball.position / np.array([4096.0, 5120.0, 2044.0]),
+            [car.boost_amount / 100.0, float(car.on_ground), float(car.can_flip), float(car.has_flip),
+             float(car.is_boosting), float(car.is_supersonic), float(car.handbrake), float(car.has_jumped)],
+        ]
+        for other, oc in state.cars.items():
+            if other == agent:
+                continue
+            parts += [local(oc.physics.position - ph.position) / self.POS,
+                      local(oc.physics.linear_velocity - ph.linear_velocity) / self.VEL,
+                      [oc.boost_amount / 100.0, float(oc.on_ground)]]
+        return np.concatenate([np.asarray(p, dtype=np.float32).ravel() for p in parts])
 
 
 # ---------------------------------------------------------------- reward shaping
@@ -133,12 +190,15 @@ class LoggedCombinedReward(RewardFunction[Any, GameState, float]):
 class RocketLeagueEnv(gym.Env):
     metadata = {"render_modes": []}
 
-    def __init__(self, timeout_seconds: float = 20.0, no_touch_seconds: float = 8.0, opponent: str = "noop", start: str = "kickoff"):
+    def __init__(self, timeout_seconds: float = 20.0, no_touch_seconds: float = 8.0, opponent: str = "noop", start: str = "kickoff",
+                 obs: str = "default"):
         super().__init__()
         if opponent not in OPPONENTS:
             raise ValueError(f"opponent must be one of {OPPONENTS}, got {opponent!r}")
         if start not in START_MODES:
             raise ValueError(f"start must be one of {START_MODES}, got {start!r}")
+        if obs not in OBS_MODES:
+            raise ValueError(f"obs must be one of {OBS_MODES}, got {obs!r}")
         self._opponent_mode = opponent
         self._timeout_seconds = timeout_seconds
         self._steps = 0
@@ -148,6 +208,7 @@ class RocketLeagueEnv(gym.Env):
         # Ground-driving rows of the lookup table, keyed by (throttle, steer, boost, handbrake).
         # Columns are [throttle, steer, pitch, yaw, roll, jump, boost, handbrake]; on the ground
         # the table sets yaw = steer and leaves pitch/roll/jump at 0.
+        self._jump_in_place = int(np.where((self._lookup == [0, 0, 0, 0, 0, 1, 0, 0]).all(axis=1))[0][0])
         self._ground = {
             (int(r[0]), int(r[1]), int(r[6]), int(r[7])): i
             for i, r in enumerate(self._lookup)
@@ -162,7 +223,7 @@ class RocketLeagueEnv(gym.Env):
         )
         self._rlgym = RLGym(
             state_mutator=MutatorSequence(FixedTeamSizeMutator(blue_size=1, orange_size=1), make_start_mutator(start)),
-            obs_builder=DefaultObs(zero_padding=None),
+            obs_builder=CarFrameObs() if obs == "relative" else DefaultObs(zero_padding=None),
             action_parser=RepeatAction(LookupTableAction(), repeats=TICK_SKIP),
             reward_fn=self._reward,
             termination_cond=GoalCondition(),
@@ -185,6 +246,10 @@ class RocketLeagueEnv(gym.Env):
         Ground-only (never jumps or flips), so it is a simple but real opponent that contests the ball."""
         car = self._rlgym.state.cars[self._opp]
         if not car.on_ground:
+            # Upside down on its roof: jumping flips it back onto its wheels. (chaser_v1 just waited,
+            # so after the first hard hit it was stuck for the rest of the episode.)
+            if self._opponent_mode == "chaser" and car.physics.up[2] < 0.3:
+                return self._jump_in_place
             return self._noop_index
         phys = car.physics
         to_ball = self._rlgym.state.ball.position - phys.position
@@ -199,7 +264,7 @@ class RocketLeagueEnv(gym.Env):
     def _opponent_action(self) -> int:
         if self._opponent_mode == "random":
             return int(self.np_random.integers(len(self._lookup)))
-        if self._opponent_mode == "chaser":
+        if self._opponent_mode in ("chaser", "chaser_v1"):
             return self._chaser_action()
         return self._noop_index
 

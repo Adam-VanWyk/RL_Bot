@@ -23,11 +23,13 @@ def main():
     p.add_argument("--episodes", type=int, default=50)
     p.add_argument("--opponent", default="noop", choices=list(OPPONENTS))
     p.add_argument("--start", default="kickoff", choices=["kickoff", "random", "mixed"], help="episode start states")
+    p.add_argument("--obs", default="default", choices=["default", "relative"],
+                   help="must match how the model was trained")
     p.add_argument("--seed-offset", type=int, default=10_000, help="episode i uses seed seed_offset + i")
     p.add_argument("--stochastic", action="store_true", help="sample actions instead of using the argmax")
     args = p.parse_args()
 
-    env = RocketLeagueEnv(opponent=args.opponent, start=args.start)
+    env = RocketLeagueEnv(opponent=args.opponent, start=args.start, obs=args.obs)
     model = PPO.load(args.model, device="cpu")
 
     scored = conceded = touched = 0
@@ -57,7 +59,7 @@ def main():
 
     N = args.episodes
     mode = "stochastic" if args.stochastic else "deterministic"
-    print(f"{N} episodes vs {args.opponent} opponent, {args.start} starts ({mode} policy, seeds {args.seed_offset}..{args.seed_offset + N - 1})")
+    print(f"{N} episodes vs {args.opponent} opponent, {args.start} starts, {args.obs} obs ({mode} policy, seeds {args.seed_offset}..{args.seed_offset + N - 1})")
     print(f"goals scored: {scored}, goals conceded: {conceded}")
     print(f"episodes with a ball touch: {touched}/{N}")
     print(f"mean episode length: {np.mean(lengths):.0f} agent steps (~{np.mean(lengths) * 8 / 120:.1f} s)")
